@@ -1,0 +1,28 @@
+#!/bin/bash
+#SBATCH --job-name=vmamba_job
+#SBATCH --ntasks=1
+#SBATCH --time=02:00:00
+#SBATCH --mem=8G
+#SBATCH --output=../logs_output/vmamba_output-%A.out
+#SBATCH --error=../logs_error/vmamba_error-%A.err
+
+
+module purge
+module load 2023
+module load Anaconda3/2023.07-2
+
+module load CUDA/12.1.1
+
+
+source $(conda info --base)/etc/profile.d/conda.sh
+
+conda create -n vmamba python=3.10 -y
+
+
+conda activate vmamba
+
+pip install torch==2.2 torchvision torchaudio triton pytest chardet yacs termcolor fvcore seaborn packaging ninja einops numpy==1.24.4 timm==0.4.12
+
+pip install https://github.com/state-spaces/mamba/releases/download/v2.2.4/mamba_ssm-2.2.4+cu12torch2.2cxx11abiTRUE-cp310-cp310-linux_x86_64.whl
+
+python ../vmamba.py

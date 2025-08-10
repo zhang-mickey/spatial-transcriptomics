@@ -19,6 +19,8 @@
 
 import torch
 import warnings
+import scanpy as sc
+from timm import create_model
 
 WITH_TRITON = True
 # WITH_TRITON = False
@@ -2488,26 +2490,55 @@ def do_throughput(name="vmamba_tiny_s1l8", data="/media/memfs/ImageNet_ILSVRC201
     throughput(data_loader_val, model)
 
 
-if __name__ == "__main__":
-    # do_validate("vanilla_vmamba_tiny") # 82.17106973558698 96.03223806724185 0.7879069638634182
-    # do_validate("vanilla_vmamba_small") # 83.4609923402307 96.47021178881855 0.7160880894021359
-    # do_validate("vanilla_vmamba_base") # 83.72897626157689 96.62420254754197 0.6968230148378597
-    # do_validate("vmamba_tiny_s2l5") # 82.48905065741832 95.99624022634936 0.7805328359985901
-    # do_validate("vmamba_small_s2l15") # 83.64898106090746 96.59420434667109 0.7185911423439594
-    # do_validate("vmamba_base_s2l15") # 83.87896726211686 96.71219726709586 0.7198247987933224
-    # do_validate("vmamba_tiny_s1l8") # 83.87896726211686 96.71219726709586 0.7198247987933224
-    # do_validate("vmamba_small_s1l20") # 83.33899965941008 96.42621442606632 nan
-    # do_validate("vmamba_base_s1l20") # 83.79097254317328 96.61420314781112 0.7243299191111033
+def clr_normalize_each_cell(adata, inplace=True):
+    """Normalize count vector for each cell, i.e. for each row of .X"""
 
-    # do_throughput("vanilla_vmamba_tiny")
-    # do_throughput("vanilla_vmamba_small")
-    # do_throughput("vanilla_vmamba_base")
-    # do_throughput("vmamba_tiny_s2l5")
-    # do_throughput("vmamba_small_s2l15")
-    # do_throughput("vmamba_base_s2l15")
-    do_throughput("vmamba_tiny_s1l8")
-    # do_throughput("vmamba_small_s1l20")
-    # do_throughput("vmamba_base_s1l20")
+    import numpy as np
+    import scipy
+    import scipy.sparse as sp
+    def seurat_clr(x):
+        # TODO: support sparseness
+        s = np.sum(np.log1p(x[x > 0]))
+        exp = np.exp(s / len(x))
+        return np.log1p(x / exp)
+
+    if not inplace:
+        adata = adata.copy()
+
+    # apply to dense or sparse matrix, along axis. returns dense matrix
+    adata.X = np.apply_along_axis(
+        seurat_clr, 1, (adata.X.toarray() if scipy.sparse.issparse(adata.X) else np.array(adata.X))
+    )
+    adata.X = sp.csr_matrix(adata.X)
+    return adata
+
+
+if __name__ == "__main__":
+    stpro = sc.read_h5ad("../Hist2ST/Breast-protein.h5ad")
+    stpro.layers['counts'] = stpro.X.copy()
+    # Cal_Spatial_Net(stpro, rad_cutoff=1.3)
+    stpro = clr_normalize_each_cell(stpro)
+
+    stpro.obsm['pos_pixel'] = stpro.obsm['spatial'] * stpro.uns['spatial']['LCM']['scalefactors']['tissue_hires_scalef']
+    stpro_train = stpro[:10500, :]
+    stpro_test = stpro[10500:, :]
+
+    # obsm['spatial'] (N, 2) 的数组，代表每个 spot 的二维坐标 (x, y)
+    n_pos = stpro_train.obsm['spatial'].max() + 1
+
+    # crop each spot image to 112x112 pixels using the center coordinates of each spot.
+    centers = stpro.obsm['pos_pixel'].astype(int)
+    radius = 224 // 4
+    n_patches = len(centers)
+    patches = torch.zeros((n_patches, 3, 2 * radius, 2 * radius))
+
+    im = torch.Tensor(stpro.uns['spatial']['LCM']['images']['hires'])  # (2140, 2140, 3)
+    im = im.permute(2, 0, 1)  # -> (3, H, W)
+    im = im.unsqueeze(0)  # -> (1, 3, H, W)
+
+    model = create_model("vmamba_tiny_s1l8", pretrained=True, img_size=(2140, 2140), patch_size=224)
+
+    model(im)
 
 
 
