@@ -20,7 +20,10 @@
 import torch
 import warnings
 import scanpy as sc
+from torch.utils.data import DataLoader, TensorDataset
+import torch.optim as optim
 from timm import create_model
+from tqdm import tqdm
 
 WITH_TRITON = True
 # WITH_TRITON = False
@@ -2053,8 +2056,9 @@ class VSSM(nn.Module):
             x = x + pos_embed
         for layer in self.layers:
             x = layer(x)
+        embedding = x
         x = self.classifier(x)
-        return x
+        return embedding, x
 
     def flops(self, shape=(3, 224, 224), verbose=True):
         # shape = self.__input_shape__[1:]
@@ -2513,32 +2517,96 @@ def clr_normalize_each_cell(adata, inplace=True):
     return adata
 
 
+class VmambaRegression(nn.Module):
+    def __init__(self, num_genes):
+        super().__init__()
+        self.backbone = create_model("vmamba_tiny_s1l8", pretrained=True, img_size=(112, 112))
+        self.fc = nn.Linear(self.backbone.num_features, num_genes)
+
+    def forward(self, x):
+        out = self.backbone(x)
+        if isinstance(out, tuple):
+            out = out[0]  # 取第一个输出
+        if out.dim() == 3:
+            out = out.mean(dim=1)
+        elif out.dim() == 4:  # 例如 (batch, channels, H, W)
+            out = out.mean(dim=[2, 3])  # 池化空间维度
+        return out, self.fc(out)
+
+
 if __name__ == "__main__":
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
     stpro = sc.read_h5ad("../Hist2ST/Breast-protein.h5ad")
     stpro.layers['counts'] = stpro.X.copy()
     # Cal_Spatial_Net(stpro, rad_cutoff=1.3)
     stpro = clr_normalize_each_cell(stpro)
-
     stpro.obsm['pos_pixel'] = stpro.obsm['spatial'] * stpro.uns['spatial']['LCM']['scalefactors']['tissue_hires_scalef']
     stpro_train = stpro[:10500, :]
     stpro_test = stpro[10500:, :]
-
-    # obsm['spatial'] (N, 2) 的数组，代表每个 spot 的二维坐标 (x, y)
+    # gene_train 对应的目标: [N, G]  (G 是基因数)
+    gene_train = torch.tensor(stpro_train.X.toarray(), dtype=torch.float32)  # 稀疏转 dense
+    num_genes = gene_train.shape[1]
+    print("num_genes", num_genes)
     n_pos = stpro_train.obsm['spatial'].max() + 1
 
-    # crop each spot image to 112x112 pixels using the center coordinates of each spot.
     centers = stpro.obsm['pos_pixel'].astype(int)
     radius = 224 // 4
     n_patches = len(centers)
     patches = torch.zeros((n_patches, 3, 2 * radius, 2 * radius))
-
     im = torch.Tensor(stpro.uns['spatial']['LCM']['images']['hires'])  # (2140, 2140, 3)
-    im = im.permute(2, 0, 1)  # -> (3, H, W)
-    im = im.unsqueeze(0)  # -> (1, 3, H, W)
+    im = im.permute(1, 0, 2)
 
-    model = create_model("vmamba_tiny_s1l8", pretrained=True, img_size=(2140, 2140), patch_size=224)
+    for i in range(n_patches):
+        center = centers[i]
+        x, y = center
+        patch = im[(x - radius):(x + radius), (y - radius):(y + radius), :]  ## im.shape: [9260, 9912, 3]
+        patches[i] = patch.permute(2, 0, 1)  ## torch.Size([3, 112, 112])
 
-    model(im)
+    model = VmambaRegression(num_genes=5952).to(device)
+
+    patches_train = patches[:10500, ]
+    patches_test = patches[10500:, ]
+    train_dataset = TensorDataset(patches_train, gene_train)
+
+    train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
+    criterion = nn.MSELoss()
+    optimizer = optim.Adam(model.parameters(), lr=1e-4)
+
+    for epoch in range(1):
+        model.train()
+        total_loss = 0
+
+        # tqdm包裹DataLoader，显示进度条
+        train_loader_iter = tqdm(train_loader, desc=f"Epoch {epoch + 1}", ncols=100)
+
+        for i, (batch_imgs, batch_targets) in enumerate(train_loader_iter):
+            batch_imgs = batch_imgs.to(device)
+            batch_targets = batch_targets.to(device)
+
+            optimizer.zero_grad()
+            embedding, outputs = model(batch_imgs)
+            loss = criterion(outputs, batch_targets)
+            loss.backward()
+            optimizer.step()
+
+            total_loss += loss.item() * batch_imgs.size(0)
+
+            # 动态显示当前平均loss
+            avg_loss = total_loss / ((i + 1) * train_loader.batch_size)
+            train_loader_iter.set_postfix(loss=f"{avg_loss:.4f}")
+
+        print(f"Epoch {epoch + 1} finished. Average Loss: {avg_loss:.4f}")
+
+    # im = torch.Tensor(stpro.uns['spatial']['LCM']['images']['hires'])  # (2140, 2140, 3)
+    # im = im.permute(2, 0, 1)  # -> (3, H, W)
+    # im = im.unsqueeze(0)      # -> (1, 3, H, W)
+
+    # model = create_model("vmamba_tiny_s1l8", pretrained=True, img_size=(2140,2140),patch_size=112)
+
+    # embedding, x = model(im)
+    # print(embedding)
+    # print(embedding.shape)
 
 
 
