@@ -16,7 +16,7 @@
 ##########################################################
 # csm_triton.py
 ##########################################################
-
+import numpy as np
 import torch
 import warnings
 import scanpy as sc
@@ -2577,7 +2577,7 @@ if __name__ == "__main__":
         model.train()
         total_loss = 0
 
-        # tqdm包裹DataLoader，显示进度条
+
         train_loader_iter = tqdm(train_loader, desc=f"Epoch {epoch + 1}", ncols=100)
 
         for i, (batch_imgs, batch_targets) in enumerate(train_loader_iter):
@@ -2597,6 +2597,33 @@ if __name__ == "__main__":
             train_loader_iter.set_postfix(loss=f"{avg_loss:.4f}")
 
         print(f"Epoch {epoch + 1} finished. Average Loss: {avg_loss:.4f}")
+
+
+
+    print("eval")
+    # ====== 验证流程 ======
+    model.eval()
+    with torch.no_grad():
+        patches_test = patches_test.to(device)
+        gene_test = torch.tensor(stpro_test.X.toarray(), dtype=torch.float32).to(device)
+
+        embedding, outputs = model(patches_test)
+        test_loss = criterion(outputs, gene_test).item()
+
+        # 也可以计算皮尔逊相关系数（按基因）
+        outputs_np = outputs.cpu().numpy()
+        targets_np = gene_test.cpu().numpy()
+        corrs = []
+        for g in range(outputs_np.shape[1]):
+            if np.std(targets_np[:, g]) > 0:  # 避免全零导致nan
+                corr = np.corrcoef(outputs_np[:, g], targets_np[:, g])[0, 1]
+                corrs.append(corr)
+        mean_corr = np.mean(corrs)
+
+    print(f"Test MSE: {test_loss:.4f}")
+    print(f"Mean Pearson correlation: {mean_corr:.4f}")
+
+
 
     # im = torch.Tensor(stpro.uns['spatial']['LCM']['images']['hires'])  # (2140, 2140, 3)
     # im = im.permute(2, 0, 1)  # -> (3, H, W)
